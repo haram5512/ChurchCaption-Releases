@@ -21,9 +21,9 @@ for package in ("transformers","tokenizers","numpy","librosa","qwen-omni-utils",
     v=reference.get("packages",{}).get(package)
     if v and re.fullmatch(r"[0-9A-Za-z.!+_-]+", v):
         pins.append(f"{package}=={v}")
-# serialized=True requires the same Python major/minor as the deploy CLI.
-# The isolated .modal-env runs Python 3.11; pinned ASR packages support it.
-image = (modal.Image.debian_slim(python_version="3.11")
+# serialized=True requires the same Python major/minor as the GitHub runner.
+# The PC reference uses Python 3.12; librosa 1.0.1 requires Python >=3.12.
+image = (modal.Image.debian_slim(python_version="3.12")
     .apt_install("libgomp1", "libsndfile1", "sox", "ffmpeg", "build-essential")
     .pip_install("qwen-asr[vllm]==0.0.6", "vllm==0.14.0", "torch==2.9.1",
                  "fastapi", "uvicorn[standard]", *pins)
