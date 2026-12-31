@@ -1,0 +1,83 @@
+name: Deploy signed ChurchCaption release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing locally signed draft release tag (vX.Y.Z)
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: churchcaption-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      MODAL_ENVIRONMENT: main
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check draft and version
+        run: |
+          [[ "$TAG" =~ ^v[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$ ]]
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          test "$(gh release view "$TAG" --json isPrerelease --jq .isPrerelease)" = false
+          LATEST="$(gh release view --json tagName --jq .tagName)"
+          python -c 'import sys; v=lambda s:tuple(map(int,s.removeprefix("v").split("."))); assert v(sys.argv[1])>v(sys.argv[2]), "No downgrade"' "$TAG" "$LATEST"
+          mkdir -p assets
+          gh release download "$TAG" -D assets -p manifest.json -p manifest.sig -p 'client-*.zip' -p 'server-*.zip' -p pc_environment.json
+      - name: Verify signature, package and protocol
+        run: |
+          python -m pip install modal==1.7.1 numpy fastapi websocket-client==1.9.2
+          python automation/verify_release.py assets "$TAG"
+          python automation/test_server.py
+          mkdir -p automation/baseline
+          gh release download v1.0.10 -D automation/baseline -p manifest.json -p manifest.sig -p server-1.0.10.zip
+          python automation/test_parity.py
+      - name: Check deployment credentials
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          MODAL_PROXY_KEY: ${{ secrets.MODAL_PROXY_KEY }}
+          MODAL_PROXY_SECRET: ${{ secrets.MODAL_PROXY_SECRET }}
+          MODAL_ENDPOINT: ${{ secrets.MODAL_ENDPOINT }}
+        run: |
+          for variable in MODAL_TOKEN_ID MODAL_TOKEN_SECRET MODAL_PROXY_KEY MODAL_PROXY_SECRET MODAL_ENDPOINT; do
+            if [ -z "${!variable}" ]; then echo "Missing GitHub secret: $variable"; exit 1; fi
+          done
+      - name: Deploy Modal
+        id: deploy
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: modal deploy --env main --tag "$TAG" automation/cloud.py
+      - name: Verify live GPU and streaming
+        env:
+          MODAL_PROXY_KEY: ${{ secrets.MODAL_PROXY_KEY }}
+          MODAL_PROXY_SECRET: ${{ secrets.MODAL_PROXY_SECRET }}
+          MODAL_ENDPOINT: ${{ secrets.MODAL_ENDPOINT }}
+        run: python automation/smoke_cloud.py "$TAG"
+      - name: Publish signed client and PC server
+        id: publish
+        run: gh release edit "$TAG" --draft=false --latest
+      - name: Roll back Modal if release did not publish
+        if: failure() && steps.deploy.outcome == 'success' && steps.publish.outcome != 'success'
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+            modal app rollback churchcaption-qwen --env main
+          else
+            echo "Release appears published or status uncertain; inspect before rollback."
+          fi
