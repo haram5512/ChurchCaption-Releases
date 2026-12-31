@@ -1,0 +1,71 @@
+name: Test West Coast ChurchCaption
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/test-west-route.yml'
+permissions:
+  contents: read
+concurrency:
+  group: churchcaption-west-route-test
+  cancel-in-progress: false
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TAG: v1.0.11
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify signed production baseline
+        run: |
+          python -m pip install modal==1.7.1 numpy fastapi websocket-client==1.9.2
+          mkdir -p assets
+          gh release download "$TAG" -D assets -p manifest.json -p manifest.sig -p 'client-*.zip' -p 'server-*.zip' -p pc_environment.json
+          python automation/verify_release.py assets "$TAG"
+          python automation/test_server.py
+      - name: Prepare isolated west routing deployment
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          src = Path("automation/cloud.py").read_text()
+          replacements = {
+              'app = modal.App("churchcaption-qwen", include_source=False)': 'app = modal.App("churchcaption-qwen-west", include_source=False)',
+              'gpu=["L4","A10"],': 'gpu=["L4","A10"], routing_region="us-west",',
+              '    model = cc_server.load_model()': '    import os\n    print("Allocated GPU region:", os.environ.get("MODAL_REGION"), flush=True)\n    model = cc_server.load_model()'
+          }
+          for old, new in replacements.items():
+              assert src.count(old) == 1
+              src = src.replace(old, new)
+          Path("automation/cloud_west.py").write_text(src)
+          smoke = Path("automation/smoke_cloud.py").read_text()
+          replacements = {
+              "runtime=health.get('runtime',{})": "runtime=health.get('runtime',{})\nprint('Allocated GPU:', runtime.get('gpu', 'unknown'), flush=True)",
+              '    for first in (0,5):': '    prior_infer=0.0\n    for first in (0,5):',
+              '        ws.send_binary(body)': '        sent_at=time.monotonic()\n        ws.send_binary(body)',
+              "                if e['seq']!=first+4:raise RuntimeError('Frame ACK mismatch')": "                if e['seq']!=first+4:raise RuntimeError('Frame ACK mismatch')\n                infer=float(e.get('inference_seconds',prior_infer))\n                elapsed=time.monotonic()-sent_at\n                print('Runner batch ACK ms:', round(elapsed*1000), 'inference ms:', round((infer-prior_infer)*1000), 'other processing + network ms:', round((elapsed-infer+prior_infer)*1000), flush=True)\n                prior_infer=infer"
+          }
+          for old, new in replacements.items():
+              assert smoke.count(old) == 1
+              smoke = smoke.replace(old, new)
+          Path("automation/smoke_west.py").write_text(smoke)
+          PY
+      - name: Deploy isolated test app
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: modal deploy --env main --tag "$TAG" automation/cloud_west.py
+      - name: Verify GPU streaming and ACK timing
+        env:
+          MODAL_PROXY_KEY: ${{ secrets.MODAL_PROXY_KEY }}
+          MODAL_PROXY_SECRET: ${{ secrets.MODAL_PROXY_SECRET }}
+          MODAL_ENDPOINT: https://ihalam62--churchcaption-qwen-west-captions.us-west.modal.run
+        run: python automation/smoke_west.py "$TAG"
